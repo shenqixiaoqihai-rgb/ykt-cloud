@@ -1,0 +1,321 @@
+/**
+ * 雨课堂云端签到 - Cloudflare Worker 版
+ *
+ * 两把钥匙（都在 Cloudflare 后台设置成 Secret）：
+ *   YKT_TOKEN  访问口令：App 连服务用
+ *   DATA_KEY   64 位十六进制：AES-256-GCM 加密存储的 cookie
+ *
+ * 这样即使 KV 内容或后台账号泄露，没有 DATA_KEY 也解不出 cookie。
+ *
+ * 另有 KV 绑定：YKT_KV
+ */
+
+const UA =
+  'Mozilla/5.0 (Linux; Android 14; Pixel 6) AppleWebKit/537.36 ' +
+  '(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36 RainClassroom/6.6.0';
+
+const DEFAULT_DOMAIN = 'www.yuketang.cn';
+
+// ---------------------------------------------------------------- 加密
+
+function b64encode(bytes) {
+  let binary = '';
+  for (const b of new Uint8Array(bytes)) binary += String.fromCharCode(b);
+  return btoa(binary);
+}
+
+function b64decode(text) {
+  const binary = atob(text);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+function hexToBytes(hex) {
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) return null;
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+async function dataKey(env) {
+  const raw = (env.DATA_KEY || '').trim();
+  if (!raw) return null;
+  const bytes = hexToBytes(raw);
+  if (!bytes) throw new Error('DATA_KEY 必须是 64 位十六进制字符');
+  return crypto.subtle.importKey('raw', bytes, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+}
+
+async function seal(key, plain) {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const cipher = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv },
+    key,
+    new TextEncoder().encode(plain),
+  );
+  return { iv: b64encode(iv), ct: b64encode(cipher) };
+}
+
+async function unseal(key, box) {
+  if (!box || !box.iv || !box.ct) return null;
+  try {
+    const plain = await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: b64decode(box.iv) },
+      key,
+      b64decode(box.ct),
+    );
+    return new TextDecoder().decode(plain);
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- 存取
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'Content-Type': 'application/json; charset=utf-8' },
+  });
+}
+
+function headers(cookie, auth) {
+  const h = {
+    'User-Agent': UA,
+    Cookie: cookie,
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
+    Referer: `https://${DEFAULT_DOMAIN}/`,
+  };
+  if (auth) h.Authorization = `Bearer ${auth}`;
+  return h;
+}
+
+/** 读出账号并把 cookie 解密；返回 [{name, cookie, enc}]。 */
+async function readAccounts(env) {
+  const raw = await env.YKT_KV.get('accounts');
+  if (!raw) return [];
+  let stored;
+  try {
+    stored = JSON.parse(raw);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(stored)) return [];
+  const key = await dataKey(env);
+  const accounts = [];
+  for (const item of stored) {
+    if (!item || !item.name) continue;
+    let cookie = item.cookie || '';
+    if (item.enc) {
+      const plain = key ? await unseal(key, item.enc) : null;
+      if (!plain) continue; // 没有密钥或解密失败：跳过，避免用坏数据签到
+      cookie = plain;
+    }
+    if (!cookie) continue;
+    accounts.push({ name: item.name, cookie, enc: item.enc || null });
+  }
+  return accounts;
+}
+
+async function writeAccounts(env, accounts) {
+  const key = await dataKey(env);
+  const stored = [];
+  for (const acc of accounts) {
+    if (!acc.cookie) continue;
+    if (key) {
+      stored.push({ name: acc.name, enc: await seal(key, acc.cookie) });
+    } else {
+      stored.push({ name: acc.name, cookie: acc.cookie });
+    }
+  }
+  await env.YKT_KV.put('accounts', JSON.stringify(stored));
+}
+
+async function record(env, detail) {
+  const raw = await env.YKT_KV.get('events');
+  let events = [];
+  try {
+    events = raw ? JSON.parse(raw) : [];
+  } catch {
+    events = [];
+  }
+  events.unshift({ time: new Date().toISOString(), detail });
+  await env.YKT_KV.put('events', JSON.stringify(events.slice(0, 20)));
+}
+
+// ---------------------------------------------------------------- 雨课堂
+
+async function activeLessons(account) {
+  const res = await fetch(`https://${DEFAULT_DOMAIN}/api/v3/classroom/on-lesson-upcoming-exam`, {
+    headers: headers(account.cookie),
+  });
+  if (!res.ok) return { lessons: [], error: `HTTP ${res.status}` };
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    return { lessons: [], error: '响应不是 JSON' };
+  }
+  if (data.code !== 0 && data.code != null) {
+    return { lessons: [], error: `code=${data.code} ${data.msg || ''}`.trim() };
+  }
+  return { lessons: (data.data && data.data.onLessonClassrooms) || [], error: null };
+}
+
+async function doCheckin(account, lessonId) {
+  const res = await fetch(`https://${DEFAULT_DOMAIN}/api/v3/lesson/checkin`, {
+    method: 'POST',
+    headers: headers(account.cookie),
+    body: JSON.stringify({ source: 21, lessonId, joinIfNotIn: true }),
+  });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+  }
+  const token = (data.data && data.data.lessonToken) || '';
+  return {
+    ok: res.ok && !!token,
+    detail: res.ok ? (token ? '拿到 lessonToken' : `code=${data.code} ${data.msg || ''}`) : `HTTP ${res.status}`,
+  };
+}
+
+async function signedSet(env, name) {
+  const raw = await env.YKT_KV.get(`signed:${name}`);
+  try {
+    return new Set(raw ? JSON.parse(raw) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+async function saveSigned(env, name, set) {
+  await env.YKT_KV.put(`signed:${name}`, JSON.stringify(Array.from(set).slice(-50)));
+}
+
+async function pollAll(env) {
+  const accounts = await readAccounts(env);
+  let signedCount = 0;
+  const failures = [];
+
+  for (const account of accounts) {
+    const { lessons, error } = await activeLessons(account);
+    if (error) {
+      failures.push(`${account.name}: ${error}`);
+      continue;
+    }
+    if (!lessons.length) continue;
+
+    const signed = await signedSet(env, account.name);
+    for (const lesson of lessons) {
+      const lessonId = String(lesson.lessonId || lesson.id || '');
+      if (!lessonId || signed.has(lessonId)) continue;
+      const result = await doCheckin(account, lessonId);
+      if (result.ok) {
+        signed.add(lessonId);
+        signedCount += 1;
+        await record(env, `${account.name} 已签到 ${lesson.courseName || lessonId}`);
+      } else {
+        failures.push(`${account.name} 签到失败: ${result.detail}`);
+      }
+    }
+    await saveSigned(env, account.name, signed);
+  }
+
+  if (failures.length) await record(env, failures.slice(0, 3).join('；'));
+  return { signedCount, failures };
+}
+
+// ---------------------------------------------------------------- 路由
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const token = request.headers.get('X-Token') || '';
+    if (!env.YKT_TOKEN || token !== env.YKT_TOKEN) {
+      return json({ ok: false, error: '口令错误' }, 401);
+    }
+
+    if (url.pathname === '/api/status') {
+      const accounts = await readAccounts(env);
+      let events = [];
+      try {
+        events = JSON.parse((await env.YKT_KV.get('events')) || '[]');
+      } catch {
+        events = [];
+      }
+      return json({
+        ok: true,
+        running: true,
+        encrypted: !!(env.DATA_KEY || '').trim(),
+        accounts: accounts.map((a) => a.name),
+        events,
+      });
+    }
+
+    if (url.pathname === '/api/health') {
+      const accounts = await readAccounts(env);
+      const items = [];
+      if (!accounts.length) {
+        items.push({ name: '账号', ok: false, detail: '还没有上传账号' });
+      } else {
+        const account = accounts[0];
+        const t0 = Date.now();
+        const { lessons, error } = await activeLessons(account);
+        items.push({
+          name: `${account.name} 课程接口`,
+          ok: !error,
+          detail: error || `正常，正在上课 ${lessons.length} 门`,
+          ms: Date.now() - t0,
+        });
+        if (!error && lessons.length) {
+          const lessonId = String(lessons[0].lessonId || lessons[0].id || '');
+          const t1 = Date.now();
+          const result = await doCheckin(account, lessonId);
+          items.push({
+            name: `签到演练：${lessons[0].courseName || lessonId}`,
+            ok: result.ok,
+            detail: result.detail,
+            ms: Date.now() - t1,
+          });
+        }
+      }
+      return json({ ok: items.every((i) => i.ok), items, encrypted: !!(env.DATA_KEY || '').trim() });
+    }
+
+    if (url.pathname === '/api/register' && request.method === 'POST') {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return json({ ok: false, error: '请求不是 JSON' }, 400);
+      }
+      const incoming = (body.accounts || []).filter((a) => a && a.cookie);
+      if (!incoming.length) return json({ ok: false, error: '没有有效的 cookie' }, 400);
+
+      const existing = await readAccounts(env);
+      const byName = new Map(existing.map((a) => [a.name, a]));
+      for (const item of incoming) {
+        const name = item.name || 'account';
+        byName.set(name, { name, cookie: item.cookie, enc: null });
+      }
+      await writeAccounts(env, Array.from(byName.values()));
+      await record(env, `已更新账号：${incoming.map((a) => a.name || 'account').join(', ')}`);
+      return json({ ok: true, count: byName.size });
+    }
+
+    if (url.pathname === '/api/run') {
+      const result = await pollAll(env);
+      return json({ ok: result.failures.length === 0, ...result });
+    }
+
+    return json({ ok: false, error: '未知接口' }, 404);
+  },
+
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(pollAll(env));
+  },
+};
